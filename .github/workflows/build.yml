@@ -1,0 +1,103 @@
+# Copy this file to the PUBLIC repo JorchCanelo/cloudflared-builds as .github/workflows/build.yml
+# (see docs/SELF_HOSTING.md §5). It is only a template here: GitHub runs workflows from .github/workflows only.
+#
+# Builds Cloudflare's cloudflared from its official source tag with the standard Go toolchain for baseline x86-64
+# (GOAMD64=v1, no cgo). Cloudflare's own binaries hang on the server's Pentium P6100; this build doesn't.
+# Each new upstream version becomes a release here with: cloudflared-linux-amd64, its .sha256 and version.txt.
+name: Build cloudflared (baseline x86-64)
+
+on:
+  schedule:
+    - cron: "17 10 * * 6" # Saturdays 10:17 UTC; the server checks on Sundays
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "cloudflared tag to build (empty = latest)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Find the version to build
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$(gh release view --repo cloudflare/cloudflared --json tagName -q .tagName)}"
+          if ! printf '%s' "$tag" | grep -Eq '^[0-9]{4}\.[0-9]+\.[0-9]+$'; then
+            echo "Unexpected tag: $tag"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Already built $tag, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out cloudflared ${{ steps.tag.outputs.tag }}
+        if: steps.tag.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          repository: cloudflare/cloudflared
+          ref: ${{ steps.tag.outputs.tag }}
+          path: src
+
+      - name: Set up Go (version from cloudflared's go.mod)
+        if: steps.tag.outputs.skip == 'false'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache: false
+
+      - name: Build
+        if: steps.tag.outputs.skip == 'false'
+        working-directory: src
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+          GOAMD64: v1
+        run: |
+          mkdir -p ../dist
+          go build -trimpath \
+            -ldflags "-s -w -X main.Version=${TAG} -X main.BuildTime=$(date -u +%Y-%m-%d-%H%M)" \
+            -o ../dist/cloudflared-linux-amd64 ./cmd/cloudflared
+          cd ../dist
+          ./cloudflared-linux-amd64 --version
+          sha256sum cloudflared-linux-amd64 > cloudflared-linux-amd64.sha256
+          printf '%s\n' "$TAG" > version.txt
+
+      - name: Publish release
+        if: steps.tag.outputs.skip == 'false'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "cloudflared $TAG (baseline x86-64)" \
+            --notes "Built from cloudflare/cloudflared@$TAG with the standard Go toolchain (GOAMD64=v1, CGO_ENABLED=0)."
+
+      # Scheduled workflows of public repos stop after 60 days without commits: record each build as a commit.
+      - name: Record the build (keeps the schedule alive)
+        if: steps.tag.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          path: self
+      - if: steps.tag.outputs.skip == 'false'
+        working-directory: self
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          printf '%s\n' "$TAG" > LATEST
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add LATEST
+          git commit -m "Build cloudflared $TAG"
+          git push
